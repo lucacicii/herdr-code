@@ -625,16 +625,37 @@ textarea:focus-visible {
   cursor: pointer;
 }
 
-.ctx-menu-item:hover {
+.ctx-menu-item:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+
+.ctx-menu-item:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .ctx-menu-item.danger {
   color: var(--status-error);
 }
 
-.ctx-menu-item.danger:hover {
+.ctx-menu-item.danger:hover:not(:disabled) {
   background: var(--status-error-bg);
+}
+
+.ctx-menu-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 2px 4px;
+}
+
+.ctx-menu-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding-left: 8px;
+  margin: 2px 0;
 }
 
 @keyframes spinSlow {

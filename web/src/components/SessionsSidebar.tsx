@@ -1,7 +1,9 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   ChevronRight,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   GitBranch,
@@ -12,6 +14,7 @@ import {
   PanelsTopLeft,
   Pencil,
   Pin,
+  Plus,
   RefreshCw,
   Terminal as TerminalIcon,
   X,
@@ -35,6 +38,8 @@ interface SessionsSidebarProps {
   onOpenAllSessions: () => void;
   // Makes a new Herdr space (name + folder) and selects it.
   onOpenNewSpace: () => void;
+  // Makes a new session and auto-creates/joins its Herdr space.
+  onOpenNewSession: () => void;
   includeFinished: boolean;
   onToggleIncludeFinished: () => void;
 }
@@ -179,7 +184,7 @@ type CtxMenu =
   | { kind: 'space'; ws: Workspace; x: number; y: number }
   | { kind: 'terminal'; t: TerminalInfo; x: number; y: number };
 
-const MENU_WIDTH = 190;
+const MENU_WIDTH = 210;
 
 export function SessionsSidebar({
   workspaces,
@@ -194,6 +199,7 @@ export function SessionsSidebar({
   onOpenHistory,
   onOpenAllSessions,
   onOpenNewSpace,
+  onOpenNewSession,
   includeFinished,
   onToggleIncludeFinished,
 }: SessionsSidebarProps) {
@@ -207,10 +213,13 @@ export function SessionsSidebar({
   const [collapsedParents, setCollapsedParents] = useState<Record<string, boolean>>({});
   const [now, setNow] = useState(() => Date.now());
   const [ctxMenu, setCtxMenu] = useState<CtxMenu | null>(null);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [movingSpaceId, setMovingSpaceId] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   // Clamp the context menu against its rendered height: a space menu grows or
-  // shrinks with the optional "Show in Herdr.app" item.
+  // shrinks with the optional "Show in Herdr.app" item, and a session menu can expand
+  // its target-space list.
   useLayoutEffect(() => {
     const el = menuRef.current;
     if (!ctxMenu || !el) return;
@@ -218,7 +227,7 @@ export function SessionsSidebar({
     const x = Math.max(8, Math.min(ctxMenu.x, window.innerWidth - rect.width - 8));
     const y = Math.max(8, Math.min(ctxMenu.y, window.innerHeight - rect.height - 8));
     if (x !== ctxMenu.x || y !== ctxMenu.y) setCtxMenu({ ...ctxMenu, x, y });
-  }, [ctxMenu]);
+  }, [ctxMenu, moveOpen]);
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 30000);
@@ -254,6 +263,10 @@ export function SessionsSidebar({
   }, [agentsOnly]);
 
   const tabTerminalMap = useMemo(() => collectTabTerminals(herdrSpaces), [herdrSpaces]);
+  const herdrSpaceByID = useMemo(
+    () => new Map(herdrSpaces.map((sp) => [sp.id, sp])),
+    [herdrSpaces]
+  );
 
   // Map terminal address -> workspace
   const terminalToWorkspace = useMemo(() => {
@@ -469,6 +482,8 @@ export function SessionsSidebar({
     // rendered menu box.
     const x = Math.min(e.clientX, window.innerWidth - MENU_WIDTH - 8);
     const y = e.clientY;
+    setMoveOpen(false);
+    setMovingSpaceId(null);
     setCtxMenu(
       payload.kind === 'space'
         ? { kind: 'space', ws: payload.ws, x, y }
@@ -540,6 +555,21 @@ export function SessionsSidebar({
       return;
     }
     onTerminalsMutated();
+  };
+
+  const moveSessionToSpace = async (t: TerminalInfo, ws: Workspace) => {
+    if (!ws.space_id || movingSpaceId) return;
+    setMovingSpaceId(ws.space_id);
+    try {
+      await api.moveTerminalToSpace(t.address, ws.space_id);
+      setCtxMenu(null);
+      setMoveOpen(false);
+      onTerminalsMutated();
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : 'Could not move this session to that space');
+    } finally {
+      setMovingSpaceId(null);
+    }
   };
 
   const renderStatusIndicator = (state: AgentState, compactBlocked = false) => {
@@ -848,9 +878,11 @@ export function SessionsSidebar({
           {organizedSpaces.map(({ ws, isWorktree }) => {
             const isActive = ws.id === activeWorkspaceId;
             const firstAddr = ws.terminals[0]?.address;
-            const herdrMeta = firstAddr ? tabTerminalMap.get(firstAddr) : undefined;
-            const avatarColor = getSpaceColor(ws, herdrMeta?.space, herdrColors);
-            const displayName = herdrMeta?.space?.name || ws.name;
+            const herdrSpace =
+              (ws.space_id ? herdrSpaceByID.get(ws.space_id) : undefined) ||
+              (firstAddr ? tabTerminalMap.get(firstAddr)?.space : undefined);
+            const avatarColor = getSpaceColor(ws, herdrSpace, herdrColors);
+            const displayName = herdrSpace?.name || ws.name;
             const showBranch =
               ws.branch &&
               ((ws.branch !== 'main' && ws.branch !== 'master') ||
@@ -1054,6 +1086,14 @@ export function SessionsSidebar({
             >
               {sortMode === 'priority' ? <ListOrdered size={12} /> : <Layers size={12} />}
             </button>
+            <button
+              className="btn btn-ghost btn-icon"
+              style={{ width: 20, height: 20 }}
+              title="New session (auto-creates space)"
+              onClick={onOpenNewSession}
+            >
+              <Plus size={12} />
+            </button>
           </div>
         </div>
 
@@ -1177,15 +1217,92 @@ export function SessionsSidebar({
               )}
             </>
           ) : (
-            <>
-              <div className="ctx-menu-label">
-                {ctxMenu.t.name || cleanTerminalTitle(ctxMenu.t.title) || ctxMenu.t.foreground?.name || 'Session'}
-              </div>
-              <button className="ctx-menu-item danger" onClick={() => void closeSession(ctxMenu.t)}>
-                <X size={12} />
-                {childrenByParent.get(ctxMenu.t.address)?.length ? 'Close Session + Sub-sessions' : 'Close Session'}
-              </button>
-            </>
+            (() => {
+              const t = ctxMenu.t;
+              const slashIdx = t.address.indexOf('/');
+              const termMachine = slashIdx > 0 ? t.address.slice(0, slashIdx) : '';
+              const currentSpaceId =
+                t.labels?.['herdr.space'] ||
+                tabTerminalMap.get(t.address)?.space.id ||
+                terminalToWorkspace.get(t.address)?.space_id ||
+                '';
+              const targetSpaces = spaceRows.filter(
+                (ws) => ws.space_id && !ws.closed && (ws.machine || '') === termMachine
+              );
+              return (
+                <>
+                  <div className="ctx-menu-label">
+                    {t.name || cleanTerminalTitle(t.title) || t.foreground?.name || 'Session'}
+                  </div>
+                  <button
+                    className="ctx-menu-item"
+                    onClick={() => setMoveOpen((v) => !v)}
+                    disabled={Boolean(movingSpaceId)}
+                  >
+                    <FolderInput size={12} />
+                    <span style={{ flex: 1 }}>Move to Space</span>
+                    {moveOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  </button>
+                  {moveOpen && (
+                    <div className="ctx-menu-sub">
+                      {targetSpaces.length === 0 ? (
+                        <div style={{ padding: '4px 7px', fontSize: 11, color: 'var(--text-muted)' }}>
+                          No available spaces
+                        </div>
+                      ) : (
+                        targetSpaces.map((ws) => {
+                          const firstAddr = ws.terminals[0]?.address;
+                          const herdrMeta = firstAddr ? tabTerminalMap.get(firstAddr) : undefined;
+                          const color = getSpaceColor(ws, herdrMeta?.space, herdrColors);
+                          const label = herdrMeta?.space?.name || ws.name;
+                          const isCurrent = ws.space_id === currentSpaceId;
+                          const isBusy = movingSpaceId === ws.space_id;
+                          return (
+                            <button
+                              key={ws.id}
+                              className="ctx-menu-item"
+                              disabled={isCurrent || Boolean(movingSpaceId)}
+                              onClick={() => void moveSessionToSpace(t, ws)}
+                              title={isCurrent ? 'Already in this space' : `Move to ${label}`}
+                            >
+                              <span
+                                style={{
+                                  width: 8,
+                                  height: 8,
+                                  borderRadius: 2,
+                                  background: color,
+                                  flexShrink: 0,
+                                }}
+                              />
+                              <span
+                                style={{
+                                  flex: 1,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {label}
+                              </span>
+                              {isBusy ? (
+                                <Loader2 size={11} className="spin-slow" />
+                              ) : isCurrent ? (
+                                <Check size={11} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                              ) : null}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                  <div className="ctx-menu-divider" />
+                  <button className="ctx-menu-item danger" onClick={() => void closeSession(t)}>
+                    <X size={12} />
+                    {childrenByParent.get(t.address)?.length ? 'Close Session + Sub-sessions' : 'Close Session'}
+                  </button>
+                </>
+              );
+            })()
           )}
         </div>
       )}

@@ -228,3 +228,23 @@ func TestClosedSpaceKeepsItsRowForHistory(t *testing.T) {
 		t.Fatalf("closed row lost its identity: %+v", list[0])
 	}
 }
+
+func TestSavedWorkspaceFollowsAppSpaceName(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(nil, filepath.Join(t.TempDir(), "workspaces.json"))
+	if _, err := mgr.Add(context.Background(), dir, true); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetSpaceLister(fakeSpaces{{ID: "sp1", Name: "renamed-space", Folder: dir}})
+
+	list, err := mgr.List(context.Background(), ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected 1 workspace, got %+v", list)
+	}
+	if list[0].Name != "renamed-space" || list[0].SpaceID != "sp1" {
+		t.Fatalf("expected workspace to adopt app space name, got %+v", list[0])
+	}
+}

@@ -82,6 +82,7 @@ export function App() {
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [showQuickOpen, setShowQuickOpen] = useState(false);
   const [showNewTerminal, setShowNewTerminal] = useState(false);
+  const [newTerminalMode, setNewTerminalMode] = useState<'workspace' | 'session'>('workspace');
   // Directory the new-terminal dialog should start in: the focused tab's own cwd
   // when it has one, so a terminal opened from a tab lands where that tab lives.
   const [newTerminalCwd, setNewTerminalCwd] = useState<string | null>(null);
@@ -313,7 +314,13 @@ export function App() {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'hc.connected' || msg.type === 'hc.disconnected' || msg.type === 'hc.snapshot' || msg.type === 'hc.event') {
+          if (
+            msg.type === 'hc.connected' ||
+            msg.type === 'hc.disconnected' ||
+            msg.type === 'hc.snapshot' ||
+            msg.type === 'hc.event' ||
+            (typeof msg.type === 'string' && msg.type.startsWith('herdr.'))
+          ) {
             scheduleRefresh();
           } else if (msg.type === 'fs.changed') {
             setRefreshSignal((n) => n + 1);
@@ -546,6 +553,11 @@ export function App() {
             onOpenHistory={(wsId) => setHistoryWorkspaceId(wsId)}
             onOpenAllSessions={() => setShowAllSessions(true)}
             onOpenNewSpace={() => setShowNewSpace(true)}
+            onOpenNewSession={() => {
+              setNewTerminalMode('session');
+              setNewTerminalCwd(activeWorkspace?.path ?? null);
+              setShowNewTerminal(true);
+            }}
             includeFinished={includeFinished}
             onToggleIncludeFinished={() => setIncludeFinished((v) => !v)}
           />
@@ -573,6 +585,7 @@ export function App() {
             onAddPathChip={addFileRef}
             onOpenPath={(p) => void openInOS(p)}
             onOpenNewTerminal={(cwd) => {
+              setNewTerminalMode(activeWorkspace ? 'workspace' : 'session');
               setNewTerminalCwd(cwd ?? null);
               setShowNewTerminal(true);
             }}
@@ -639,17 +652,23 @@ export function App() {
         />
       )}
 
-      {showNewTerminal && activeWorkspace && (
+      {showNewTerminal && (
         <NewTerminalModal
+          mode={newTerminalMode}
           workspace={activeWorkspace}
+          workspaces={workspaces}
           defaultCwd={newTerminalCwd}
           onClose={() => setShowNewTerminal(false)}
-          onCreated={(term) => {
+          onCreated={(term, createdWsId) => {
+            const targetWsId = createdWsId ?? activeWorkspace?.id ?? null;
+            if (targetWsId && targetWsId !== activeWorkspaceId) {
+              setActiveWorkspaceId(targetWsId);
+            }
             void refreshData().then(() => {
               if (term.address) {
                 setTerminalFocusReq({
                   address: term.address,
-                  wsId: activeWorkspace?.id ?? null,
+                  wsId: targetWsId,
                   seq: Date.now(),
                 });
               }

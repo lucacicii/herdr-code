@@ -111,6 +111,10 @@ func NewManager(hcClient *hc.Client, configPath string) *Manager {
 	return m
 }
 
+func SpaceRowID(spaceID string) string {
+	return workspaceIDForPath("herdr-space:" + spaceID)
+}
+
 func workspaceIDForPath(p string) string {
 	sum := sha256.Sum256([]byte(p))
 	return hex.EncodeToString(sum[:6])
@@ -450,6 +454,9 @@ func (m *Manager) spaceWorkspace(ctx context.Context, wsMap, byPath map[string]*
 	if path != "" {
 		if ws, ok := byPath[path]; ok && (ws.SpaceID == "" || ws.SpaceID == spaceID) {
 			ws.SpaceID = spaceID
+			if n := names[spaceID]; n != "" {
+				ws.Name = n
+			}
 			return ws
 		}
 	}
@@ -567,6 +574,9 @@ func (m *Manager) List(ctx context.Context, opts ListOptions) ([]Workspace, erro
 			if ws, ok := byPath[path]; ok && (ws.SpaceID == "" || ws.SpaceID == sp.ID) {
 				ws.SpaceID = sp.ID
 				ws.Machine = machine
+				if sp.Name != "" {
+					ws.Name = sp.Name
+				}
 				spaceOrder[ws.ID] = spaceOrder[rowID]
 				delete(spaceOrder, rowID)
 				continue

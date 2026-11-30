@@ -204,6 +204,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/terminals", s.authJSON(s.handleListTerminals))
 	s.mux.HandleFunc("GET /api/sessions", s.authJSON(s.handleListSessions))
 	s.mux.HandleFunc("POST /api/terminals", s.authJSON(s.handleCreateTerminal))
+	s.mux.HandleFunc("POST /api/terminals/{id}/move-space", s.authJSON(s.handleMoveTerminalToSpace))
 	s.mux.HandleFunc("POST /api/terminals/{id}/send", s.authJSON(s.handleSendTerminal))
 	s.mux.HandleFunc("GET /api/terminals/{id}/output", s.authJSON(s.handleTerminalOutput))
 	s.mux.HandleFunc("POST /api/terminals/{id}/keys", s.authJSON(s.handleKeysTerminal))
@@ -717,6 +718,7 @@ func (s *Server) handleCreateTerminal(w http.ResponseWriter, r *http.Request) {
 		Argv        []string          `json:"argv"`
 		Name        string            `json:"name"`
 		Keep        bool              `json:"keep"`
+		AutoSpace   bool              `json:"auto_space"`
 		Labels      map[string]string `json:"labels"`
 		Cols        uint16            `json:"cols"`
 		Rows        uint16            `json:"rows"`
@@ -725,7 +727,7 @@ func (s *Server) handleCreateTerminal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err)
 		return
 	}
-	cwd := body.Cwd
+	cwd := expandTilde(strings.TrimSpace(body.Cwd))
 	workspacePath := ""
 	spaceID := ""
 	if body.WorkspaceID != "" {
@@ -786,11 +788,127 @@ func (s *Server) handleCreateTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	// A terminal created in a workspace that is an app space belongs in that space,
 	// so both clients show the same terminals. Off the request path: the app needs a
-	// round trip and the terminal is already usable.
+	// round trip and the terminal is already usable. When auto_space is requested,
+	// ensure/create the space synchronously so the caller receives space_id & workspace_id.
+	resp := map[string]any{"terminal": res.Terminal}
 	if spaceID != "" && res.Terminal.Address != "" {
-		go s.keepInSpace(spaceID, res.Terminal.Address)
+		if body.AutoSpace && s.herdrApp.Available() {
+			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			err := s.herdrApp.Keep(ctx, spaceID, []string{res.Terminal.Address})
+			cancel()
+			if err != nil {
+				log.Printf("show %s in Herdr space %s: %v", res.Terminal.Address, spaceID, err)
+				resp["space_error"] = err.Error()
+			} else {
+				resp["space_id"] = spaceID
+				resp["workspace_id"] = s.resolveSpaceWorkspaceID(r.Context(), spaceID)
+			}
+		} else {
+			go s.keepInSpace(spaceID, res.Terminal.Address)
+		}
+	} else if spaceID == "" && body.AutoSpace && res.Terminal.Address != "" {
+		if !s.herdrApp.Available() {
+			resp["space_error"] = happ.ErrUnavailable.Error()
+		} else {
+			projectDir := workspacePath
+			if projectDir == "" {
+				projectDir = cwd
+			}
+			if projectDir == "" {
+				projectDir = res.Terminal.Cwd
+			}
+			projectName := ""
+			if projectDir != "" {
+				base := filepath.Base(filepath.Clean(projectDir))
+				if base != "" && base != "." && base != string(filepath.Separator) {
+					projectName = base
+				}
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			ensuredID, created, err := s.herdrApp.EnsureSpaceForTerminal(ctx, projectName, projectDir, res.Terminal.Address)
+			cancel()
+			if err != nil {
+				log.Printf("auto-space for %s (%s): %v", res.Terminal.Address, projectDir, err)
+				resp["space_error"] = err.Error()
+			} else if ensuredID != "" {
+				wsID := s.resolveSpaceWorkspaceID(r.Context(), ensuredID)
+				resp["space_id"] = ensuredID
+				resp["workspace_id"] = wsID
+				resp["space_created"] = created
+				s.hub.Broadcast(map[string]any{
+					"type":         "herdr.space.adopted",
+					"workspace_id": wsID,
+					"space_id":     ensuredID,
+					"timestamp":    time.Now().UnixMilli(),
+				})
+			}
+		}
 	}
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) resolveSpaceWorkspaceID(ctx context.Context, spaceID string) string {
+	if list, err := s.workspaces.List(ctx, workspace.ListOptions{}); err == nil {
+		for _, ws := range list {
+			if ws.SpaceID == spaceID {
+				return ws.ID
+			}
+		}
+	}
+	return workspace.SpaceRowID(spaceID)
+}
+
+func (s *Server) handleMoveTerminalToSpace(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, errors.New("terminal id is required"))
+		return
+	}
+	var body struct {
+		SpaceID     string `json:"space_id"`
+		WorkspaceID string `json:"workspace_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err)
+		return
+	}
+	targetSpaceID := strings.TrimSpace(body.SpaceID)
+	if targetSpaceID == "" && strings.TrimSpace(body.WorkspaceID) != "" {
+		if ws, err := s.workspaces.ResolveWorkspace(r.Context(), strings.TrimSpace(body.WorkspaceID)); err == nil {
+			targetSpaceID = ws.SpaceID
+		}
+	}
+	if targetSpaceID == "" {
+		writeJSONError(w, http.StatusBadRequest, errors.New("space_id is required"))
+		return
+	}
+	if !s.herdrApp.Available() {
+		writeJSONError(w, http.StatusNotImplemented, happ.ErrUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	targetFolder, err := s.herdrApp.MoveTerminal(ctx, targetSpaceID, id)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err)
+		return
+	}
+	if targetFolder != "" {
+		_ = s.hc.SetLabels(r.Context(), id, map[string]string{workspace.WorkspaceLabel: targetFolder})
+	}
+	wsID := s.resolveSpaceWorkspaceID(r.Context(), targetSpaceID)
+	s.hub.Broadcast(map[string]any{
+		"type":         "herdr.space.adopted",
+		"workspace_id": wsID,
+		"space_id":     targetSpaceID,
+		"timestamp":    time.Now().UnixMilli(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"terminal":     id,
+		"space_id":     targetSpaceID,
+		"workspace_id": wsID,
+	})
 }
 
 // keepInSpace shows a terminal in an existing Herdr app space. The app writes the
@@ -937,6 +1055,12 @@ func (s *Server) handleRenameSpace(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, err)
 		return
 	}
+	s.hub.Broadcast(map[string]any{
+		"type":      "herdr.space.renamed",
+		"space_id":  id,
+		"name":      name,
+		"timestamp": time.Now().UnixMilli(),
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "space_id": id, "name": name})
 }
 

@@ -48,6 +48,7 @@ export interface Workspace {
   id: string;
   name: string;
   path: string;
+  machine?: string;
   is_git_repo: boolean;
   branch?: string;
   ahead?: number;

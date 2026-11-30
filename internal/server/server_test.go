@@ -168,3 +168,31 @@ func TestDependenciesEndpoints(t *testing.T) {
 		t.Fatalf("expected 400 for invalid target, got %d", rec.Code)
 	}
 }
+
+func TestMoveTerminalToSpaceValidation(t *testing.T) {
+	srv := New(Config{
+		SocketPath:   filepath.Join(t.TempDir(), "nonexistent.sock"),
+		Version:      "test",
+		HerdrAppPath: "/nonexistent/herdr-app",
+	})
+	defer srv.Close()
+	h := srv.Handler()
+
+	// Missing space_id must return 400
+	req := httptest.NewRequest(http.MethodPost, "/api/terminals/t8n/move-space", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing space_id, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Unavailable herdr-app must return 501
+	req = httptest.NewRequest(http.MethodPost, "/api/terminals/t8n/move-space", strings.NewReader(`{"space_id":"sp1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 when herdr-app unavailable, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

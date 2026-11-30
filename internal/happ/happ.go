@@ -41,7 +41,9 @@ func (c *Client) Path() string {
 	if c.path != "" {
 		if resolved, err := exec.LookPath(c.path); err == nil {
 			c.path = resolved
+			return c.path
 		}
+		c.path = ""
 		return c.path
 	}
 	if env := strings.TrimSpace(os.Getenv("HERDR_APP_BIN")); env != "" {
@@ -49,7 +51,7 @@ func (c *Client) Path() string {
 			c.path = resolved
 			return c.path
 		}
-		c.path = env
+		c.path = ""
 		return c.path
 	}
 	candidates := []string{"herdr-app"}
@@ -285,6 +287,151 @@ func (c *Client) Adopt(ctx context.Context, name, folder string, terminals []str
 		}
 	}
 	return result, nil
+}
+
+// FindLocalSpaceByFolder returns the first local space whose folder resolves to targetDir.
+func (c *Client) FindLocalSpaceByFolder(ctx context.Context, targetDir string) (*Space, error) {
+	canonTarget := cleanDirPath(targetDir)
+	if canonTarget == "" {
+		return nil, nil
+	}
+	list, err := c.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list.Spaces {
+		sp := &list.Spaces[i]
+		if sp.Machine != nil && *sp.Machine != "" {
+			continue
+		}
+		if cleanDirPath(sp.Folder) == canonTarget {
+			return sp, nil
+		}
+	}
+	return nil, nil
+}
+
+// EnsureSpaceForTerminal attaches terminal to an existing local space matching folder,
+// or creates a new space named after the project and moves terminal into it.
+func (c *Client) EnsureSpaceForTerminal(ctx context.Context, name, folder, terminal string) (string, bool, error) {
+	if terminal == "" {
+		return "", false, errors.New("terminal is required")
+	}
+	if folder != "" {
+		if existing, err := c.FindLocalSpaceByFolder(ctx, folder); err == nil && existing != nil {
+			if err := c.Keep(ctx, existing.ID, []string{terminal}); err != nil {
+				return "", false, err
+			}
+			return existing.ID, false, nil
+		}
+	}
+	res, err := c.Adopt(ctx, name, folder, []string{terminal})
+	if err != nil {
+		return "", false, err
+	}
+	return res.SpaceID, res.Created, nil
+}
+
+// MoveTerminal moves a live terminal into targetSpaceID, parking it first if it currently
+// belongs to another space. Returns the target space's folder when available.
+func (c *Client) MoveTerminal(ctx context.Context, targetSpaceID, terminal string) (string, error) {
+	if targetSpaceID == "" {
+		return "", errors.New("space id is required")
+	}
+	if terminal == "" {
+		return "", errors.New("terminal is required")
+	}
+	list, err := c.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	var targetSpace *Space
+	currentSpaceID := ""
+	for i := range list.Spaces {
+		sp := &list.Spaces[i]
+		if sp.ID == targetSpaceID {
+			targetSpace = sp
+		}
+		for _, tab := range sp.Tabs {
+			for _, t := range tab.Terminals {
+				if t.Terminal == terminal {
+					currentSpaceID = sp.ID
+				}
+			}
+		}
+	}
+	if targetSpace == nil {
+		return "", fmt.Errorf("space not found: %s", targetSpaceID)
+	}
+	termMachine := ""
+	if idx := strings.Index(terminal, "/"); idx > 0 {
+		termMachine = terminal[:idx]
+	}
+	targetMachine := ""
+	if targetSpace.Machine != nil {
+		targetMachine = *targetSpace.Machine
+	}
+	if termMachine != targetMachine {
+		return "", fmt.Errorf("cannot move terminal %s across machines (%q -> %q)", terminal, termMachine, targetMachine)
+	}
+	if currentSpaceID == targetSpaceID {
+		return targetSpace.Folder, nil
+	}
+	if currentSpaceID != "" {
+		if _, err := c.Do(ctx, "terminal.park", map[string]string{"terminal": terminal}); err != nil {
+			return "", fmt.Errorf("park %s: %w", terminal, err)
+		}
+		c.waitForParked(ctx, currentSpaceID, terminal)
+	}
+	if err := c.Keep(ctx, targetSpaceID, []string{terminal}); err != nil {
+		return "", err
+	}
+	return targetSpace.Folder, nil
+}
+
+func (c *Client) waitForParked(ctx context.Context, oldSpaceID, terminal string) {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := c.List(ctx)
+		if err != nil {
+			return
+		}
+		stillThere := false
+		for _, sp := range list.Spaces {
+			if sp.ID != oldSpaceID {
+				continue
+			}
+			for _, tab := range sp.Tabs {
+				for _, t := range tab.Terminals {
+					if t.Terminal == terminal {
+						stillThere = true
+					}
+				}
+			}
+		}
+		if !stillThere {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func cleanDirPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return filepath.Clean(p)
 }
 
 // Keep gives terminals a pane in an existing space. The app only keeps terminals in

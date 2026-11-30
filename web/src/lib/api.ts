@@ -172,11 +172,27 @@ export const api = {
     argv?: string[];
     name?: string;
     keep?: boolean;
+    auto_space?: boolean;
   }) =>
-    req<{ terminal: TerminalInfo }>('/api/terminals', {
+    req<{
+      terminal: TerminalInfo;
+      space_id?: string;
+      workspace_id?: string;
+      space_created?: boolean;
+      space_error?: string;
+    }>('/api/terminals', {
       method: 'POST',
       body: JSON.stringify(opts),
     }),
+
+  moveTerminalToSpace: (id: string, spaceId: string) =>
+    req<{ ok: boolean; terminal: string; space_id: string; workspace_id: string }>(
+      `/api/terminals/${encodeURIComponent(id)}/move-space`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ space_id: spaceId }),
+      }
+    ),
 
   /** Every agent conversation run in a space, newest first. */
   listSessions: (workspaceId: string) =>
